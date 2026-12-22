@@ -247,8 +247,8 @@ def checkSamplesAfterGrouping(input) {
         error("Please check input samplesheet -> Multiple runs of a sample must be of the same datatype i.e. single-end or paired-end: ${metas[0].id}")
     }
 
-    // Check that multiple runs of the same sample are not mixed compressed/uncompressed
-    def compression_ok = fastqs.flatten().collect{ fq -> fq.name.endsWith('.gz') }.unique().size() == 1
+    // CAT_FASTQ requires a single compression format. The UMI file is read separately.
+    def compression_ok = fastqs.collectMany { lane -> lane.take(2) }.collect{ fq -> fq.name.endsWith('.gz') }.unique().size() == 1
     if (!compression_ok) {
         error("Please check input samplesheet -> Multiple runs of a sample must not mix compressed and uncompressed FASTQ files: ${metas[0].id}")
     }
@@ -276,6 +276,62 @@ def checkSamplesAfterGrouping(input) {
             original_transcriptome_bam: null
         ]
         return [ meta_no_bams, fastqs ]
+    }
+}
+
+// UMI extraction and deduplication are configured for the whole run. BAM inputs
+// can retain the original FASTQ paths in a generated samplesheet without reprocessing them.
+def validateUmiInputs(rows) {
+    def fastq_rows = rows.findAll { _meta, _r1, _r2, genome, transcriptome, _umi ->
+        !(params.skip_alignment && (genome || transcriptome))
+    }
+    def inline_pattern = params.umitools_bc_pattern || params.umitools_bc_pattern2
+    if (!fastq_rows.any { _meta, _r1, _r2, _genome, _transcriptome, umi -> umi }) {
+        if (fastq_rows && params.with_umi && !params.skip_umi_extract && !inline_pattern) {
+            error("UMI-tools requires a barcode pattern to extract barcodes from the reads.")
+        }
+        return false
+    }
+    if (!params.with_umi) {
+        error("Please enable --with_umi when supplying fastq_umi.")
+    }
+    if (params.umitools_umi_separator && params.umitools_umi_separator !in [':', '_']) {
+        error("With fastq_umi, --umitools_umi_separator must be ':' or '_'.")
+    }
+    if (inline_pattern || params.umi_discard_read) {
+        error("fastq_umi supplies the entire UMI. Remove --umitools_bc_pattern, --umitools_bc_pattern2 and --umi_discard_read.")
+    }
+    fastq_rows.each { meta, r1, r2, _genome, _transcriptome, umi ->
+        if (!umi || !r1 || !r2) {
+            error("With separate UMIs, supply fastq_1, fastq_2 and fastq_umi for every FASTQ lane. Check sample ${meta.id}, ${r1}.")
+        }
+        if (umi == r1 || umi == r2) {
+            error("fastq_umi must be distinct from both biological reads for sample ${meta.id}.")
+        }
+    }
+    return true
+}
+
+def validateStarExclusionArgs(extraArgs) {
+    // Match the last-value-wins merge in conf/modules/align_star.config.
+    def overrides = extraArgs.trim().split(/\s+(?=--)/).collectEntries { option ->
+        def words = option.replaceAll(/['"]/, '').tokenize()
+        [(words[0]): words.drop(1).join(' ')]
+    }
+
+    if (overrides['--outSAMunmapped'] !in [null, 'Within', 'Within KeepPairs']) {
+        error("With --exclude_bed, use --outSAMunmapped Within to include unmapped mates in the excluded BAM.")
+    }
+    if (overrides['--outSAMreadID'] !in [null, 'Standard']) {
+        error("With --exclude_bed, use --outSAMreadID Standard to match read names across BAM and FASTQ files.")
+    }
+    if (overrides['--outSAMfilter'] !in [null, 'None']) {
+        error("With --exclude_bed, use --outSAMfilter None to keep genomic alignments available for BED filtering.")
+    }
+    // A leading STAR preset takes precedence over any tags that follow it.
+    def attributes = overrides.getOrDefault('--outSAMattributes', 'Standard').tokenize()
+    if (attributes[0] == 'None' || (attributes[0] !in ['Standard', 'All'] && 'NH' !in attributes)) {
+        error("With --exclude_bed, include NH in --outSAMattributes for unique mapping statistics.")
     }
 }
 
@@ -342,6 +398,15 @@ def validateInputParameters() {
         error("Please provide either --bbsplit_fasta_list / --bbsplit_index to run BBSplit.")
     }
 
+    if (params.exclude_bed) {
+        if (params.skip_alignment || !(params.aligner in ['star_salmon', 'star_rsem']) || params.use_sentieon_star || params.use_parabricks_star) {
+            error("--exclude_bed requires standard STAR alignment with --aligner star_salmon or star_rsem.")
+        }
+        if (params.extra_star_align_args) {
+            validateStarExclusionArgs(params.extra_star_align_args)
+        }
+    }
+
     if (params.remove_ribo_rna && params.ribo_removal_tool in ['sortmerna', 'bowtie2'] && !params.ribo_database_manifest) {
         error("Please provide --ribo_database_manifest to remove ribosomal RNA with SortMeRNA or Bowtie2.")
     }
@@ -374,12 +439,6 @@ def validateInputParameters() {
         error("--use_rustqc requires duplicate-marked BAM files. Please remove --skip_markduplicates when using --use_rustqc.")
     }
 
-    if (params.with_umi && !params.skip_umi_extract) {
-        if (!params.umitools_bc_pattern && !params.umitools_bc_pattern2) {
-            error("UMI-tools requires a barcode pattern to extract barcodes from the reads.")
-        }
-    }
-
     if (params.with_umi && params.umi_dedup_tool == "umicollapse" && params.umitools_grouping_method !in ['directional', 'adjacency', 'cluster']) {
         error("UMI grouping method '${params.umitools_grouping_method}' unsupported for umicollapse, supported methods are 'cluster', 'adjacency' and 'directional'")
     }
@@ -398,9 +457,6 @@ def validateInputParameters() {
     if (!params.skip_alignment && params.aligner == 'star_rsem') {
         if (params.rsem_index && params.star_index) {
             rsemStarIndexWarn()
-        }
-        if (params.aligner  == 'star_rsem' && params.extra_star_align_args) {
-            rsemStarExtraArgumentsWarn()
         }
         if (params.prokaryotic || params.gffread_transcript_fasta) {
             rsemProkaryoticError()
@@ -648,19 +704,6 @@ def rsemStarIndexWarn() {
         "  '--rsem_index' and '--star_index'. The pipeline will ignore the latter.\n\n" +
         "  Please see:\n" +
         "  https://github.com/nf-core/rnaseq/issues/568\n" +
-        "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
-}
-
-//
-// Print a warning if using '--aligner star_rsem' and providing '--star_extra_alignment_args'
-//
-def rsemStarExtraArgumentsWarn() {
-    log.warn "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n" +
-        "  No additional arguments can be passed to STAR when using RSEM.\n" +
-        "  Because RSEM enforces its own parameters for STAR, any extra arguments\n" +
-        "  to STAR will be ignored. Alternatively, choose the STAR+Salmon route.\n\n" +
-        "  This warning has been generated because you have provided both\n" +
-        "  '--aligner star_rsem' and '--extra_star_align_args'.\n\n" +
         "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 }
 

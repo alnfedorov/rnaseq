@@ -4,6 +4,53 @@ nextflow_pipeline {
     script "../main.nf"
     tag "pipeline"
 
+    test("Separate UMI reads follow their mates through lane merging") {
+
+        tag "fastq_umi"
+
+        when {
+            def dir = new File("$outputDir/inputs")
+            dir.mkdirs()
+            def sheet = new File(dir, "samples.csv")
+            sheet.text = "sample,fastq_1,fastq_2,strandedness,fastq_umi\n"
+            // Reverse lexical order to catch accidental filename sorting.
+            [B: 'ACGT', A: 'TGNN'].each { lane, umi ->
+                def r1 = new File(dir, "${lane}_R1.fq")
+                def r2 = new File(dir, "${lane}_R2.fq")
+                def index = new File(dir, "${lane}_R3.fq")
+                r1.text = "@${lane} 1:N:0:AG+TC\nAATT\n+\nIIII\n"
+                r2.text = "@${lane} 2:N:0:AG+TC\nGGCC\n+\nIIII\n"
+                index.text = "@${lane} 2:N:0:AG+TC\n${umi}\n+\n!!!!\n"
+                sheet << "S,$r1,$r2,unstranded,$index\n"
+            }
+            params {
+                input = sheet.toString()
+                outdir = "$outputDir"
+                with_umi = true
+                umitools_bc_pattern = null
+                save_merged_fastq = true
+                skip_alignment = true
+                skip_pseudo_alignment = true
+                skip_bbsplit = true
+                skip_trimming = true
+                skip_qc = true
+                skip_multiqc = true
+            }
+        }
+
+        then {
+            assert workflow.success
+            assert !workflow.trace.succeeded().any { it.name.contains('UMITOOLS_EXTRACT') }
+            [1, 2].each { mate ->
+                def merged = new File("$outputDir/fastq/S_${mate}.merged.fastq.gz")
+                def lines = new java.util.zip.GZIPInputStream(merged.newInputStream()).withCloseable { it.readLines() }
+                assert lines.size() == 8
+                assert lines[0] == "@B:ACGT ${mate}:N:0:AG+TC"
+                assert lines[4] == "@A:TGNN ${mate}:N:0:AG+TC"
+            }
+        }
+    }
+
     test("Params: --aligner hisat2 --umi_dedup_tool 'umicollapse'") {
 
         when {

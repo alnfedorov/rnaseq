@@ -8,6 +8,7 @@
 // MODULE: Loaded from modules/local/
 //
 include { SAMPLE_CHECK_FAILED                } from '../../modules/local/sample_check_failed'
+include { FASTQ_ATTACH_UMI                   } from '../../modules/local/fastq_attach_umi'
 include { DESEQ2_QC as DESEQ2_QC_BAM_SALMON } from '../../modules/local/deseq2_qc'
 include { DESEQ2_QC as DESEQ2_QC_RSEM        } from '../../modules/local/deseq2_qc'
 include { DESEQ2_QC as DESEQ2_QC_PSEUDO      } from '../../modules/local/deseq2_qc'
@@ -24,6 +25,7 @@ include { QUANTIFY_RSEM                         } from '../../subworkflows/nf-co
 include { BAM_DEDUP_UMI                         } from '../../subworkflows/nf-core/bam_dedup_umi'
 
 include { checkSamplesAfterGrouping      } from '../../subworkflows/local/utils_nfcore_rnaseq_pipeline'
+include { validateUmiInputs              } from '../../subworkflows/local/utils_nfcore_rnaseq_pipeline'
 include { classifyStrand                 } from '../../subworkflows/local/utils_nfcore_rnaseq_pipeline'
 include { undeterminedStrandednessMessage } from '../../subworkflows/local/utils_nfcore_rnaseq_pipeline'
 include { trimmedReadsMessage            } from '../../subworkflows/local/utils_nfcore_rnaseq_pipeline'
@@ -47,6 +49,9 @@ include { SYLPH_PROFILE              } from '../../modules/nf-core/sylph/profile
 include { SYLPHTAX_TAXPROF           } from '../../modules/nf-core/sylphtax/taxprof/main'
 include { BEDTOOLS_GENOMECOV as BEDTOOLS_GENOMECOV_FW          } from '../../modules/nf-core/bedtools/genomecov'
 include { BEDTOOLS_GENOMECOV as BEDTOOLS_GENOMECOV_REV         } from '../../modules/nf-core/bedtools/genomecov'
+include { DEEPTOOLS_BAMCOVERAGE as DEEPTOOLS_BAMCOVERAGE_FW    } from '../../modules/nf-core/deeptools/bamcoverage'
+include { DEEPTOOLS_BAMCOVERAGE as DEEPTOOLS_BAMCOVERAGE_REV   } from '../../modules/nf-core/deeptools/bamcoverage'
+include { DEEPTOOLS_BAMCOVERAGE as DEEPTOOLS_BAMCOVERAGE_COMBINED } from '../../modules/nf-core/deeptools/bamcoverage'
 include { BEDTOOLS_GENOMECOV as BEDTOOLS_GENOMECOV_COMBINED    } from '../../modules/nf-core/bedtools/genomecov'
 include { SAMTOOLS_INDEX                                       } from '../../modules/nf-core/samtools/index'
 
@@ -114,6 +119,9 @@ workflow RNASEQ {
         'hisat2'         : 'HISAT2 overall alignment rate',
         'bowtie2_salmon' : 'Bowtie2 overall alignment rate',
     ].get(params.aligner, 'Aligned reads')
+    if (params.exclude_bed) {
+        aligner_display_name = 'STAR uniquely mapped reads after BED exclusion'
+    }
 
     ch_fasta                = ch_fasta_fai.map { _meta, fasta, _fai -> fasta }.first()
     ch_transcript_fasta_fai = ch_transcript_fasta.map { fasta -> [[:], fasta, []] }
@@ -139,16 +147,16 @@ workflow RNASEQ {
     //
     // Create channel from input file provided through params.input
     //
+    def rows = samplesheetToList(params.input, "${projectDir}/assets/schema_input.json")
+    def separate_umi = validateUmiInputs(rows)
     channel
-        .fromList(samplesheetToList(params.input, "${projectDir}/assets/schema_input.json"))
+        .fromList(rows)
         .map {
-            meta, fastq_1, fastq_2, genome_bam, transcriptome_bam ->
-                def m = meta + [ id: meta.id as String ]
-                if (!fastq_2) {
-                    return [ m.id, m + [ single_end:true ], [ fastq_1 ], genome_bam, transcriptome_bam ]
-                } else {
-                    return [ m.id, m + [ single_end:false ], [ fastq_1, fastq_2 ], genome_bam, transcriptome_bam ]
-                }
+            meta, fastq_1, fastq_2, genome_bam, transcriptome_bam, fastq_umi ->
+                def m = meta + [ id: meta.id as String, single_end: !fastq_2 ]
+                def reads = fastq_2 ? [fastq_1, fastq_2] : [fastq_1]
+                if (fastq_umi) reads << fastq_umi
+                return [ m.id, m, reads, genome_bam, transcriptome_bam ]
         }
         .groupTuple()
         .map { samplesheet ->
@@ -166,6 +174,25 @@ workflow RNASEQ {
     // Get inputs for FASTQ and BAM processing paths
 
     ch_fastq = ch_input_branched.fastq
+    if (separate_umi) {
+        // Work per lane, before concatenation or trimming could change read order.
+        ch_umi_lanes = ch_fastq.flatMap { meta, lanes ->
+            def m = meta + [umi_separator: params.umitools_umi_separator ?: ':']
+            lanes.withIndex().collect { reads, i -> [m, i + 1, lanes.size(), reads[0], reads[1], reads[2]] }
+        }
+        FASTQ_ATTACH_UMI(ch_umi_lanes)
+        ch_fastq = FASTQ_ATTACH_UMI.out.reads
+            .map { meta, lane, total, r1, r2, length -> [groupKey(meta, total), [lane: lane, reads: [r1, r2], length: length]] }
+            .groupTuple()
+            .map { key, lanes ->
+                def meta = key.getGroupTarget()
+                if (lanes.collect { it.length }.unique().size() != 1) {
+                    error("Inconsistent UMI lengths across lanes of sample ${meta.id}.")
+                }
+                [meta, lanes.sort { it.lane }.collect { it.reads }]
+            }
+        ch_multiqc_files = ch_multiqc_files.mix(FASTQ_ATTACH_UMI.out.stats)
+    }
     ch_genome_bam = ch_input_branched.bam.map { meta, genome_bam, _transcriptome_bam -> [ meta, genome_bam ] }.distinct()
     ch_transcriptome_bam = ch_input_branched.bam.map { meta, _genome_bam, transcriptome_bam -> [ meta, transcriptome_bam ] }.distinct()
 
@@ -201,7 +228,7 @@ workflow RNASEQ {
         params.skip_bbsplit || !params.fasta,       // skip_bbsplit
         params.skip_fastqc || params.skip_qc,       // skip_fastqc
         params.skip_trimming,                       // skip_trimming
-        params.skip_umi_extract,                    // skip_umi_extract
+        params.skip_umi_extract || separate_umi,    // skip_umi_extract
         params.skip_linting,                        // skip_linting
         false,                                      // make_salmon_index (PREPARE_GENOME_INDICES already builds/loads this)
         false,                                      // make_sortmerna_index (PREPARE_GENOME_INDICES already builds/loads this)
@@ -258,6 +285,10 @@ workflow RNASEQ {
         .map { meta, files -> [meta.id, files] }
     ch_mqc_per_sample_bundle = ch_mqc_per_sample_bundle
         .join(ch_fastq_qc_bundle, remainder: true)
+    if (separate_umi) {
+        ch_mqc_per_sample_bundle = ch_mqc_per_sample_bundle
+            .join(FASTQ_ATTACH_UMI.out.stats.map { meta, file -> [meta.id, file] }.groupTuple(), remainder: true)
+    }
 
     //
     // SUBWORKFLOW: Alignment with STAR and gene/transcript quantification with Salmon
@@ -286,6 +317,13 @@ workflow RNASEQ {
         ch_multiqc_files                 = ch_multiqc_files.mix(ch_star_log)
         ch_mqc_per_sample_bundle         = ch_mqc_per_sample_bundle
             .join(ch_star_log.map { meta, f -> [meta.id, f] }, remainder: true)
+
+        if (params.exclude_bed) {
+            ch_multiqc_files = ch_multiqc_files.mix(ALIGN_STAR.out.exclusion_stats)
+            ch_mqc_per_sample_bundle = ch_mqc_per_sample_bundle
+                .join(ALIGN_STAR.out.exclusion_stats.map { meta, f -> [meta.id, f] }, remainder: true)
+            ch_strand_inferred_filtered_fastq = ALIGN_STAR.out.filtered_reads
+        }
 
         if (!params.with_umi && (params.skip_markduplicates || params.use_parabricks_star)) {
             // The deduplicated stats should take priority for MultiQC, but use
@@ -684,51 +722,75 @@ workflow RNASEQ {
     }
 
     //
-    // MODULE: Genome-wide coverage with BEDTools
+    // MODULE: Genome-wide coverage with BEDTools or deepTools
     // Stranded libraries get per-strand + combined bigWigs; unstranded libraries get only the combined one.
     //
     if (!params.skip_bigwig) {
+        if (params.bigwig_tool == 'bedtools') {
+            ch_genomecov_input = ch_genome_bam.map { meta, bam -> [ meta, bam, 1 ] }
+            ch_genomecov_input_stranded = ch_genomecov_input.filter { meta, _bam, _scale -> meta.strandedness in ['forward', 'reverse'] }
 
-        ch_genomecov_input = ch_genome_bam.map { meta, bam -> [ meta, bam, 1 ] }
+            BEDTOOLS_GENOMECOV_FW (
+                ch_genomecov_input_stranded,
+                [],
+                'bedGraph',
+                true
+            )
+            BEDTOOLS_GENOMECOV_REV (
+                ch_genomecov_input_stranded,
+                [],
+                'bedGraph',
+                true
+            )
+            BEDTOOLS_GENOMECOV_COMBINED (
+                ch_genomecov_input,
+                [],
+                'bedGraph',
+                true
+            )
 
-        ch_genomecov_input_stranded = ch_genomecov_input.filter { meta, _bam, _scale -> meta.strandedness in ['forward', 'reverse'] }
+            //
+            // SUBWORKFLOW: Convert bedGraph to bigWig
+            //
+            BEDGRAPH_BEDCLIP_BEDGRAPHTOBIGWIG_FORWARD (
+                BEDTOOLS_GENOMECOV_FW.out.genomecov,
+                ch_chrom_sizes
+            )
 
-        BEDTOOLS_GENOMECOV_FW (
-            ch_genomecov_input_stranded,
-            [],
-            'bedGraph',
-            true
-        )
-        BEDTOOLS_GENOMECOV_REV (
-            ch_genomecov_input_stranded,
-            [],
-            'bedGraph',
-            true
-        )
-        BEDTOOLS_GENOMECOV_COMBINED (
-            ch_genomecov_input,
-            [],
-            'bedGraph',
-            true
-        )
+            BEDGRAPH_BEDCLIP_BEDGRAPHTOBIGWIG_REVERSE (
+                BEDTOOLS_GENOMECOV_REV.out.genomecov,
+                ch_chrom_sizes
+            )
 
-        //
-        // SUBWORKFLOW: Convert bedGraph to bigWig
-        //
-        BEDGRAPH_BEDCLIP_BEDGRAPHTOBIGWIG_FORWARD (
-            BEDTOOLS_GENOMECOV_FW.out.genomecov,
-            ch_chrom_sizes
-        )
+            BEDGRAPH_BEDCLIP_BEDGRAPHTOBIGWIG_COMBINED (
+                BEDTOOLS_GENOMECOV_COMBINED.out.genomecov,
+                ch_chrom_sizes
+            )
+        } else if (params.bigwig_tool == 'deeptools') {
+            ch_fai = ch_fasta_fai.map { _meta, _fasta, fai -> fai }
+            ch_bamcov_input = ch_genome_bam.join(ch_genome_bam_index, by: [0])
+            ch_bamcov_input_stranded = ch_bamcov_input.filter { meta, _bam, _bai -> meta.strandedness in ['forward', 'reverse'] }
+            ch_blacklist = channel.value([ [:], [] ])
 
-        BEDGRAPH_BEDCLIP_BEDGRAPHTOBIGWIG_REVERSE (
-            BEDTOOLS_GENOMECOV_REV.out.genomecov,
-            ch_chrom_sizes
-        )
-
-        BEDGRAPH_BEDCLIP_BEDGRAPHTOBIGWIG_COMBINED (
-            BEDTOOLS_GENOMECOV_COMBINED.out.genomecov,
-            ch_chrom_sizes
-        )
+            DEEPTOOLS_BAMCOVERAGE_FW (
+                ch_bamcov_input_stranded,
+                ch_fasta,
+                ch_fai,
+                ch_blacklist
+            )
+            DEEPTOOLS_BAMCOVERAGE_REV (
+                ch_bamcov_input_stranded,
+                ch_fasta,
+                ch_fai,
+                ch_blacklist
+            )
+            DEEPTOOLS_BAMCOVERAGE_COMBINED (
+                ch_bamcov_input,
+                ch_fasta,
+                ch_fai,
+                ch_blacklist
+            )
+        }
     }
 
     if (!params.skip_qc) {
@@ -831,7 +893,15 @@ workflow RNASEQ {
     //
     ch_collated_versions = channel.topic('versions')
         // Read via Nextflow's Path API so remote work directories remain supported.
-        .map { entry -> entry instanceof Path ? entry.text : entry }
+        .map { entry ->
+            if (!(entry instanceof Path)) return entry
+            def content = entry.text
+            if (content.isBlank()) {
+                log.warn "Skipping empty software versions file: ${entry}"
+                return null
+            }
+            return content
+        }
         .toList()
         .map { versions -> collectVersions(versions, workflow.nextflow.version) }
         .collectFile(storeDir: "${params.outdir}/pipeline_info", name: 'nf_core_rnaseq_software_mqc_versions.yml', sort: true, newLine: true)
@@ -874,7 +944,7 @@ workflow RNASEQ {
 
     if (!params.skip_alignment && params.save_align_intermeds) {
         // Create channel with original input info and BAM paths
-        ch_fastq.map { meta, reads -> [ meta.id, meta, reads ] }
+        ch_input_branched.fastq.map { meta, reads -> [ meta.id, meta, reads ] }
             .join(ch_unprocessed_bams.map { meta, genome_bam, transcriptome_bam -> [ meta.id, meta, genome_bam, transcriptome_bam ] })
             .join(ch_percent_mapped)
             .transpose()
@@ -896,13 +966,14 @@ workflow RNASEQ {
                 def seq_platform = meta.seq_platform ?: params.seq_platform ?: ''
                 def seq_center = meta.seq_center ?: params.seq_center ?: ''
 
-                return "${meta.id},${fastq_1},${fastq_2},${meta.strandedness},${seq_platform},${seq_center},${genome_bam_published},${mapped},${transcriptome_bam_published}"
+                def umi_column = separate_umi ? ",${reads[2].toUriString()}" : ''
+                return "${meta.id},${fastq_1},${fastq_2},${meta.strandedness},${seq_platform},${seq_center},${genome_bam_published},${mapped},${transcriptome_bam_published}${umi_column}"
             }
             .collectFile(
                 name: 'samplesheet_with_bams.csv',
                 storeDir: "${params.outdir}/samplesheets",
                 newLine: true,
-                seed: 'sample,fastq_1,fastq_2,strandedness,seq_platform,seq_center,genome_bam,percent_mapped,transcriptome_bam'
+                seed: 'sample,fastq_1,fastq_2,strandedness,seq_platform,seq_center,genome_bam,percent_mapped,transcriptome_bam' + (separate_umi ? ',fastq_umi' : '')
             )
     }
 

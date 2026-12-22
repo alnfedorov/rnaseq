@@ -113,14 +113,6 @@
             "nextflow": "23.10.1"
         }
     },
-    "Test Function rsemStarExtraArgumentsWarn": {
-        "content": null,
-        "timestamp": "2024-03-06T14:33:33.141215",
-        "meta": {
-            "nf-test": "0.8.4",
-            "nextflow": "23.10.1"
-        }
-    },
     "Test Function transcriptsFastaWarn": {
         "content": null,
         "timestamp": "2024-03-06T14:33:20.618971",

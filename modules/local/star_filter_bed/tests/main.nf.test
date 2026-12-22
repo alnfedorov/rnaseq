@@ -1,0 +1,36 @@
+nextflow_process {
+    name "Test Process STAR_FILTER_BED"
+    script "../main.nf"
+    process "STAR_FILTER_BED"
+
+    test("Stage paired FASTQs with identical basenames in separate directories") {
+        options "-stub"
+
+        when {
+            def dir = new File("$outputDir/inputs")
+            ["R1/sample.fq.gz", "R2/sample.fq.gz", "g.bam", "t.bam", "Log.final.out", "exclude.bed", "genome.fai"].each { name ->
+                def fixture = new File(dir, name)
+                fixture.parentFile.mkdirs()
+                fixture.text = ""
+            }
+            process {
+                """
+                input[0] = [
+                    [id: 'S', single_end: false],
+                    file('$dir/g.bam'), file('$dir/t.bam'), file('$dir/Log.final.out'), [],
+                    [file('$dir/R1/sample.fq.gz'), file('$dir/R2/sample.fq.gz')]
+                ]
+                input[1] = file('$dir/exclude.bed')
+                input[2] = file('$dir/genome.fai')
+                input[3] = false
+                input[4] = false
+                """
+            }
+        }
+
+        then {
+            assert process.success
+            assert process.out.reads[0][1].collect { file(it).name }.sort() == ['S.clean_1.fastq.gz', 'S.clean_2.fastq.gz']
+        }
+    }
+}

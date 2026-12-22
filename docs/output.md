@@ -140,6 +140,10 @@ The FastQC plots in this directory are generated relative to the raw, input read
 
 To facilitate processing of input data which has the UMI barcode already embedded in the read name from the start, `--skip_umi_extract` can be specified in conjunction with `--with_umi`.
 
+With a [separate UMI FASTQ](usage.md#separate-umi-fastqs), `umitools/*.umi_mqc.tsv` and the **UMI read quality** table in MultiQC report the fragment count, UMI length, percentage of UMIs containing `N`, mean Phred score and percentage of UMI bases at Q30 or above. Each row covers one input lane before trimming or filtering. For samples with multiple lanes, `.lane1`, `.lane2`, etc. follow samplesheet order.
+
+`--save_umi_intermeds` saves the converted pairs as `umitools/*.umi_1.fastq.gz` and `umitools/*.umi_2.fastq.gz`.
+
 ### TrimGalore
 
 <details markdown="1">
@@ -278,6 +282,13 @@ When `--ribo_removal_tool ribodetector` is specified, the pipeline uses [RiboDet
 When BBSplit and/or rRNA removal is enabled, an additional [FastQC](http://www.bioinformatics.babraham.ac.uk/projects/fastqc/) step runs on the filtered reads. This provides QC metrics on the reads that will actually be used for alignment and quantification, allowing you to verify that filtering steps worked as expected. This section will only appear in the results when at least one filtering step (BBSplit or rRNA removal) is active and FastQC is not skipped.
 
 ## Alignment and quantification
+
+### STAR BED exclusion
+
+When `--exclude_bed` is set, the pipeline writes the following files under `<aligner>/excluded/` for each sample.
+
+- `*.excluded.bam` and its `.bai` or `.csi` index contain all genomic records for excluded fragments, including mates outside the BED.
+- `*.exclusion_mqc.tsv` reports input, excluded, retained and uniquely mapped retained fragments. The unique mapping percentage uses all retained fragments as the denominator, including unmapped fragments. It is zero if no fragments remain.
 
 ### STAR, Salmon and Kallisto
 

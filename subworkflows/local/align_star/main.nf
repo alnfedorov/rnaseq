@@ -4,6 +4,7 @@
 include { SENTIEON_STARALIGN as SENTIEON_STAR_ALIGN } from '../../../modules/nf-core/sentieon/staralign/main'
 include { PARABRICKS_RNAFQ2BAM as PARABRICKS_RNA_FQ2BAM } from '../../../modules/nf-core/parabricks/rnafq2bam/main'
 include { STAR_ALIGN                                } from '../../../modules/nf-core/star/align'
+include { STAR_FILTER_BED                           } from '../../../modules/local/star_filter_bed'
 include { BAM_SORT_STATS_SAMTOOLS                   } from '../../nf-core/bam_sort_stats_samtools'
 
 
@@ -66,7 +67,41 @@ workflow ALIGN_STAR {
     ch_bam_transcript = ch_star_out.out.bam_transcript
     ch_fastq = ch_star_out.out.fastq
     ch_tab = ch_star_out.out.tab
-    ch_percent_mapped = ch_log_final.map { meta, log -> [ meta, getStarPercentMapped(params, log) ] }
+    ch_filtered_reads = reads
+    ch_exclusion_stats = channel.empty()
+
+    if (params.exclude_bed) {
+        // A genomic hit excludes the entire fragment in both coordinate systems.
+        def need_unmapped = params.save_unaligned || (params.contaminant_screening && params.contaminant_screening_input == 'unmapped')
+        def need_reads = (!params.skip_pseudo_alignment && params.pseudo_aligner) ||
+            (!params.skip_qc && params.contaminant_screening && params.contaminant_screening_input == 'trimmed')
+        ch_inputs = ch_orig_bam.join(ch_bam_transcript, failOnMismatch: true)
+            .join(ch_log_final, failOnMismatch: true)
+        ch_inputs = need_unmapped
+            ? ch_inputs.join(ch_fastq, failOnMismatch: true)
+            : ch_inputs.map { meta, bam, tx, log -> [meta, bam, tx, log, []] }
+        ch_inputs = need_reads
+            ? ch_inputs.join(reads, failOnMismatch: true)
+            : ch_inputs.map { meta, bam, tx, log, unmapped -> [meta, bam, tx, log, unmapped, []] }
+
+        STAR_FILTER_BED(
+            ch_inputs,
+            file(params.exclude_bed, checkIfExists: true),
+            fasta_fai.map { _meta, _fasta, fai -> fai },
+            params.aligner == 'star_rsem',
+            params.bam_csi_index
+        )
+        ch_orig_bam = STAR_FILTER_BED.out.bam
+        ch_bam_transcript = STAR_FILTER_BED.out.bam_transcript
+        ch_fastq = STAR_FILTER_BED.out.unmapped
+        if (need_reads) {
+            ch_filtered_reads = STAR_FILTER_BED.out.reads
+        }
+        ch_exclusion_stats = STAR_FILTER_BED.out.stats
+        ch_percent_mapped = STAR_FILTER_BED.out.percent_mapped.map { meta, pct -> [meta, pct.toFloat()] }
+    } else {
+        ch_percent_mapped = ch_log_final.map { meta, log -> [ meta, getStarPercentMapped(params, log) ] }
+    }
 
     //
     // Sort, index BAM file and run samtools stats, flagstat and idxstats
@@ -81,6 +116,8 @@ workflow ALIGN_STAR {
     bam_sorted = ch_bam_sorted                      // channel: [ val(meta), bam_sorted     ]
     bam_transcript = ch_bam_transcript              // channel: [ val(meta), bam_transcript ]
     fastq = ch_fastq                                // channel: [ val(meta), fastq          ]
+    filtered_reads = ch_filtered_reads              // FASTQ inputs for optional post-STAR consumers
+    exclusion_stats = ch_exclusion_stats            // channel: [ val(meta), exclusion_mqc.tsv ]
     tab = ch_tab                                    // channel: [ val(meta), tab            ]
     bam = BAM_SORT_STATS_SAMTOOLS.out.bam           // channel: [ val(meta), [ bam ] ]
     index = BAM_SORT_STATS_SAMTOOLS.out.index       // channel: [ val(meta), [ index ] ]

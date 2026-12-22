@@ -295,17 +295,44 @@ nextflow_function {
     }
 
 
-    test("Test Function rsemStarExtraArgumentsWarn") {
+    [
+        '--winAnchorMultimapNmax 1000 --outFilterMultimapNmax 1000 --outSAMmultNmax 10 --outSAMprimaryFlag AllBestScore': null,
+        '--outSAMunmapped Within --outSAMreadID Standard --outSAMfilter None --outSAMattributes AS NH NM': null,
+        '--outSAMunmapped Within KeepPairs --outSAMattributes Standard': null,
+        '--outSAMattributes None --outSAMattributes All --outSAMmultNmax -1': null,
+        '--outSAMunmapped None': '--outSAMunmapped Within',
+        '--outSAMreadID Number': '--outSAMreadID Standard',
+        '--outSAMfilter KeepOnlyAddedReferences': '--outSAMfilter None',
+        '--outSAMattributes NH HI --outSAMattributes HI AS NM': 'include NH',
+        '--outSAMattributes None NH': 'include NH',
+        '--outSAMattributes None': 'include NH'
+    ].each { options, expectedError ->
+        test("STAR BED exclusion with ${options}") {
+            tag "star_exclusion"
+            function "validateInputParameters"
 
-        function "rsemStarExtraArgumentsWarn"
+            when {
+                params {
+                    fasta = 'genome.fa'
+                    gtf = 'genes.gtf'
+                    skip_bbsplit = true
+                    aligner = 'star_rsem'
+                    exclude_bed = 'exclude.bed'
+                    extra_star_align_args = options
+                }
+            }
 
-        then {
-            assertAll(
-                { assert function.success },
-                { assert snapshot(function.result).match() }
-            )
+            then {
+                def messages = function.stdout + function.stderr
+                if (expectedError) {
+                    assert function.failed
+                    assert messages.any { it.contains(expectedError) }
+                } else {
+                    assert function.success
+                    assert !messages.any { it.contains('No additional arguments can be passed to STAR') }
+                }
+            }
         }
-
     }
 
 

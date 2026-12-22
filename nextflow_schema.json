@@ -316,6 +316,14 @@
                     "description": "Path to directory or tar.gz archive for pre-built sortmerna index.",
                     "help_text": "The SortMeRNA index must be built at least once with this pipeline. Use `--save_reference` to save the index, which can then be provided via `--sortmerna_index` for future runs."
                 },
+                "exclude_bed": {
+                    "type": "string",
+                    "format": "file-path",
+                    "exists": true,
+                    "fa_icon": "fas fa-bezier-curve",
+                    "description": "Exclude entire fragments when any reported STAR alignment has an aligned base in these BED intervals.",
+                    "help_text": "The STAR index and genome FASTA must have matching contig names and lengths. Both genomic BAMs retain all contigs. The filter checks only the genomic alignments STAR reports, so limiting --outSAMmultNmax can hide overlaps. Excluded fragments are saved in a separate indexed BAM."
+                },
                 "remove_ribo_rna": {
                     "type": "boolean",
                     "fa_icon": "fas fa-trash-alt",
@@ -366,7 +374,7 @@
                 "with_umi": {
                     "type": "boolean",
                     "fa_icon": "fas fa-barcode",
-                    "description": "Enable UMI-based read deduplication."
+                    "description": "Enable UMI-based read deduplication. For paired reads with separate UMI FASTQs, supply fastq_umi for each lane."
                 },
                 "umi_dedup_tool": {
                     "type": "string",
@@ -407,7 +415,7 @@
                     "maxLength": 1,
                     "errorMessage": "The UMI separator must not contain spaces and must be a single character (e.g., ':').",
                     "fa_icon": "fas fa-star-half-alt",
-                    "description": "The character that separates the UMI in the read name. Most likely a colon if you skipped the extraction with UMI-tools and used other software."
+                    "description": "The character separating the UMI from the read name. Defaults to a colon for separate fastq_umi files."
                 },
                 "umitools_grouping_method": {
                     "type": "string",
@@ -535,7 +543,7 @@
                 "extra_star_align_args": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Extra arguments to pass to STAR alignment command in addition to defaults defined by the pipeline. Only available for the STAR-Salmon route.",
+                    "description": "Extra STAR alignment arguments for star_salmon and star_rsem. Supplied values override the pipeline defaults.",
                     "fa_icon": "fas fa-plus"
                 },
                 "extra_hisat2_align_args": {
@@ -628,7 +636,7 @@
                 "save_umi_intermeds": {
                     "type": "boolean",
                     "fa_icon": "fas fa-save",
-                    "description": "If this option is specified, intermediate FastQ and BAM files produced by UMI-tools are also saved in the results directory."
+                    "description": "Save intermediate UMI FASTQ and BAM files, including the read pairs tagged using fastq_umi."
                 },
                 "save_non_ribo_reads": {
                     "type": "boolean",
@@ -735,6 +743,13 @@
                     "description": "Taxonomic level for Bracken abundance estimations.",
                     "help_text": "Use the first letter of taxonomic levels: Domain, Phylum, Class, Order, Family, Genus, or Species. Requires --contaminant_screening option to be set to 'kraken2_bracken' to have an effect.",
                     "enum": ["D", "P", "C", "O", "F", "G", "S"]
+                },
+                "bigwig_tool": {
+                    "type": "string",
+                    "default": "bedtools",
+                    "fa_icon": "fas fa-chart-area",
+                    "description": "Specify the tool to use for bigWig file creation.",
+                    "enum": ["deeptools", "bedtools"]
                 },
                 "sylph_db": {
                     "type": "string",

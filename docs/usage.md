@@ -18,7 +18,7 @@ You will need to create a samplesheet with information about the samples you wou
 
 ### Multiple runs of the same sample
 
-The `sample` identifiers have to be the same when you have re-sequenced the same sample more than once e.g. to increase sequencing depth. The pipeline will concatenate the raw reads before performing any downstream analysis. Below is an example for the same sample sequenced across 3 lanes.
+Use the same `sample` identifier for all lanes of a sample. The pipeline concatenates the reads in samplesheet order. If you supply [separate UMI FASTQs](#separate-umi-fastqs), it attaches UMIs to each pair before concatenation.
 
 ```csv title="samplesheet.csv"
 sample,fastq_1,fastq_2,strandedness,seq_platform
@@ -114,9 +114,10 @@ TREATMENT_REP3,AEG588A6_S6_L004_R1_001.fastq.gz,,reverse,ILLUMINA
 | Column              | Description                                                                                                                                                                                                                                                                       |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `sample`            | Custom sample name. This entry will be identical for multiple sequencing libraries/runs from the same sample. Spaces in sample names are automatically converted to underscores (`_`).                                                                                            |
-| `fastq_1`           | Full path to FastQ file for Illumina short reads 1. File has to be gzipped and have the extension ".fastq.gz" or ".fq.gz".                                                                                                                                                        |
-| `fastq_2`           | Full path to FastQ file for Illumina short reads 2. File has to be gzipped and have the extension ".fastq.gz" or ".fq.gz".                                                                                                                                                        |
+| `fastq_1`           | Path to read 1 (`.fastq`, `.fq`, `.fastq.gz` or `.fq.gz`). Use the same compression format for all biological reads of a sample.                                                                                                                                                  |
+| `fastq_2`           | Path to read 2 (`.fastq`, `.fq`, `.fastq.gz` or `.fq.gz`). Leave empty for single-end data.                                                                                                                                                                                       |
 | `strandedness`      | Sample strand-specificity. Must be one of `unstranded`, `forward`, `reverse` or `auto`.                                                                                                                                                                                           |
+| `fastq_umi`         | **Optional**. Path to the [separate UMI FASTQ](#separate-umi-fastqs) for this pair of files. Requires `--with_umi`.                                                                                                                                                               |
 | `seq_platform`      | **Optional**. Sequencing platform for BAM read group `PL` tag (e.g., `ILLUMINA`). Use this column when samples were sequenced on different platforms. For a single platform across all samples, prefer `--seq_platform` instead. Per-sample values override the global parameter. |
 | `seq_center`        | **Optional**. Sequencing center for BAM read group `CN` tag. Use this column when samples come from different centers. For a single center across all samples, prefer `--seq_center` instead. Per-sample values override the global parameter.                                    |
 | `genome_bam`        | **Optional**. Full path to genome-aligned BAM file. Typically from previous pipeline runs (see [output documentation](https://nf-co.re/rnaseq/output#star-salmon-and-kallisto) or [STAR/RSEM](https://nf-co.re/rnaseq/output#star-via-rsem)).                                     |
@@ -322,6 +323,16 @@ You can use `--skip_alignment --skip_pseudo_alignment` if you only want to run t
 :::
 
 Note that `--skip_alignment` and `--skip_pseudo_alignment` prevent both the execution of alignment/pseudoalignment steps and the building of their corresponding indices. For example, using `--skip_alignment` with `--aligner star_salmon` will skip both STAR alignment and index building.
+
+### Exclude BED intervals during STAR alignment
+
+Use `--exclude_bed` with standard STAR (`star_salmon` or `star_rsem`) to filter fragments after a single STAR run. Supply a plain-text or gzipped BED file with contig, start, and end columns. This filter works independently of `--remove_ribo_rna`.
+
+The filter excludes the whole fragment if any reported genomic alignment has an aligned base inside a BED interval. Secondary and supplementary alignments count. The pipeline writes excluded fragments to an indexed BAM and applies the same exclusions to optional pseudoalignment, STAR's unmapped FASTQs, and contaminant screening with `--contaminant_screening_input trimmed`.
+
+If the merged BED intervals cover an entire contig, the retained BAM omits that contig from its header.
+
+If you customise STAR arguments, retain `--outSAMunmapped Within` (optionally with `KeepPairs`), `--outSAMreadID Standard`, and `--outSAMfilter None`. Keep the `NH` tag if you change `--outSAMattributes`.
 
 ### Sentieon acceleration for STAR
 
@@ -531,11 +542,27 @@ Per-sample tximport TSVs can be combined downstream using standard R or Python t
 
 The pipeline supports Unique Molecular Identifiers to increase the accuracy of the quantification. UMIs are short sequences used to uniquely tag each molecule in a sample library and facilitate the accurate identification of read duplicates. They must be added during library preparation and prior to sequencing, therefore require appropriate arrangements with your sequencing provider.
 
-To take UMIs into consideration during a workflow run, specify the `--with_umi` parameter. The pipeline currently supports UMIs, which are embedded within a read's sequence and UMIs, whose sequence is given inside the read's name. Please consult your kit's manual and/or contact your sequencing provider regarding the exact specification.
+Enable `--with_umi` for UMIs embedded in the read sequence, appended to the read name, or supplied in a separate FASTQ.
 
 The `--umitools_grouping_method` parameter affects [how similar, but non-identical UMIs](https://umi-tools.readthedocs.io/en/latest/reference/dedup.html#method) are treated. `directional`, the default setting, is most accurate, but computationally very demanding. Consider `percentile` or `unique` if processing many samples.
 
-#### Examples:
+#### Separate UMI FASTQs
+
+For paired-end libraries with a dedicated UMI read, add `fastq_umi` to the samplesheet and use `--with_umi`. Supply all three files for each FASTQ lane in the run.
+
+```csv title="samplesheet.csv"
+sample,fastq_1,fastq_2,strandedness,fastq_umi
+S1,S1_L001_R1.fastq.gz,S1_L001_R2.fastq.gz,reverse,S1_L001_R3.fastq.gz
+S1,S1_L002_R1.fastq.gz,S1_L002_R2.fastq.gz,reverse,S1_L002_R3.fastq.gz
+```
+
+The three files (`fastq_1`, `fastq_2` and `fastq_umi`) must have the same read IDs in the same order. Matching ignores the header text after the first whitespace and trailing `/1`, `/2` or `/3` suffixes.
+
+The pipeline appends the full UMI sequence to both mate IDs before trimming. For example, a UMI of `ATATTCTATAGG` changes `@read 1:N:0:ACGT` to `@read:ATATTCTATAGG 1:N:0:ACGT`. Separate UMI FASTQs support `:` (default) or `_` as the separator. The UMI length is inferred and must be consistent within each sample. Low-quality bases and `N` are retained and [reported](output.md#umi-tools-extract).
+
+This mode skips inline UMI extraction automatically. Omit `--umitools_bc_pattern`, `--umitools_bc_pattern2` and `--umi_discard_read`.
+
+#### Examples
 
 | UMI type     | Source                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Pipeline parameters                                                                                                                                                         |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
